@@ -1,0 +1,1177 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <sys/wait.h>
+#include <sys/time.h>
+#include <sys/stat.h>
+#include <math.h>
+
+// ============================================================
+// SECTION 1: TASK STRUCT & GLOBALS (Member 1)
+// ============================================================
+
+#define MAX_TASKS 50
+#define MAX_GANTT 500
+#define BUFFER_SIZE 5
+#define NUM_WORKERS 2
+
+typedef struct {
+    int id;
+    int type;           // 0=factorial, 1=prime, 2=fibonacci, 3=sort, 4=reverse
+    int input;
+    int priority;       // 1-5 (5 = highest)
+    int burst_time;
+    int remaining_time;
+    int arrival_time;
+    int queue_level;    // for multi-level queue: 0=high, 1=mid, 2=low
+    int waiting_time;
+    int turnaround_time;
+    int response_time;
+    int first_run_time; // when it first started running
+    int completion_time;
+    int started;
+    int completed;
+    long long result;
+    char result_str[100];
+} Task;
+
+// Task queue
+Task tasks[MAX_TASKS];
+int task_count = 0;
+
+// Gantt chart
+int gantt[MAX_GANTT];
+int gantt_len = 0;
+
+// Producer-consumer shared buffer
+Task buffer[BUFFER_SIZE];
+int buf_in = 0, buf_out = 0, buf_count = 0;
+
+pthread_mutex_t buf_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t result_mutex = PTHREAD_MUTEX_INITIALIZER;
+sem_t empty_slots, full_slots;
+
+// Results storage for comparison
+typedef struct {
+    char algo_name[30];
+    float avg_waiting;
+    float avg_turnaround;
+    float avg_response;
+    int used;
+} AlgoResult;
+
+AlgoResult comparisons[6];
+int comparison_count = 0;
+
+// Scheduled order (filled by scheduling algorithms)
+Task scheduled[MAX_TASKS];
+int scheduled_count = 0;
+
+// Completed results from threads/fork
+long long completed_results[MAX_TASKS];
+int completed_flags[MAX_TASKS];
+
+// ============================================================
+// SECTION 2: TASK FUNCTIONS (Member 4 & 5)
+// ============================================================
+
+long long do_factorial(int n) {
+    long long result = 1;
+    for (int i = 2; i <= n; i++)
+        result *= i;
+    return result;
+}
+
+long long do_prime_check(int n) {
+    if (n <= 1) return 0;
+    if (n <= 3) return 1;
+    if (n % 2 == 0) return 0;
+    for (int i = 3; i * i <= n; i += 2)
+        if (n % i == 0) return 0;
+    return 1;
+}
+
+long long do_fibonacci(int n) {
+    if (n <= 0) return 0;
+    if (n == 1) return 1;
+    long long a = 0, b = 1, c;
+    for (int i = 2; i <= n; i++) {
+        c = a + b;
+        a = b;
+        b = c;
+    }
+    return b;
+}
+
+long long do_sort(int n) {
+    // generate and sort a random array of size n
+    int *arr = malloc(n * sizeof(int));
+    if (!arr) return -1;
+    srand(42); // fixed seed so results are reproducible
+    for (int i = 0; i < n; i++)
+        arr[i] = rand() % 10000;
+    // bubble sort
+    for (int i = 0; i < n - 1; i++)
+        for (int j = 0; j < n - i - 1; j++)
+            if (arr[j] > arr[j + 1]) {
+                int tmp = arr[j];
+                arr[j] = arr[j + 1];
+                arr[j + 1] = tmp;
+            }
+    long long first = arr[0];
+    free(arr);
+    return first; // return first element as proof it sorted
+}
+
+long long do_reverse(int n) {
+    // reverse the digits of n
+    long long reversed = 0;
+    int num = n;
+    while (num > 0) {
+        reversed = reversed * 10 + num % 10;
+        num /= 10;
+    }
+    return reversed;
+}
+
+long long execute_task(Task *t) {
+    switch (t->type) {
+        case 0: return do_factorial(t->input);
+        case 1: return do_prime_check(t->input);
+        case 2: return do_fibonacci(t->input);
+        case 3: return do_sort(t->input);
+        case 4: return do_reverse(t->input);
+        default: return -1;
+    }
+}
+
+const char* task_type_name(int type) {
+    switch (type) {
+        case 0: return "Factorial";
+        case 1: return "PrimeCheck";
+        case 2: return "Fibonacci";
+        case 3: return "ArraySort";
+        case 4: return "Reverse";
+        default: return "Unknown";
+    }
+}
+
+int auto_burst(int type, int input) {
+    switch (type) {
+        case 0: return (input <= 10) ? 1 : (input <= 15) ? 2 : 3;
+        case 1: return (input <= 100) ? 1 : (input <= 1000) ? 2 : 3;
+        case 2: return (input <= 20) ? 1 : (input <= 35) ? 2 : 3;
+        case 3: return (input <= 50) ? 2 : (input <= 200) ? 4 : 6;
+        case 4: return 1;
+        default: return 2;
+    }
+}
+
+// ============================================================
+// SECTION 3: INPUT MENU (Member 1)
+// ============================================================
+
+void add_task() {
+    if (task_count >= MAX_TASKS) {
+        printf("  Task queue is full!\n");
+        return;
+    }
+
+    printf("\n  Task Types:\n");
+    printf("    1. Factorial\n");
+    printf("    2. Prime Check\n");
+    printf("    3. Fibonacci\n");
+    printf("    4. Array Sort\n");
+    printf("    5. Reverse Digits\n");
+    printf("  Select task type: ");
+
+    int type;
+    scanf("%d", &type);
+    if (type < 1 || type > 5) {
+        printf("  Invalid type.\n");
+        return;
+    }
+    type--; // convert to 0-based
+
+    printf("  Enter input value: ");
+    int input;
+    scanf("%d", &input);
+
+    printf("  Enter priority (1-5, 5=highest): ");
+    int priority;
+    scanf("%d", &priority);
+    if (priority < 1) priority = 1;
+    if (priority > 5) priority = 5;
+
+    Task t;
+    memset(&t, 0, sizeof(Task));
+    t.id = task_count + 1;
+    t.type = type;
+    t.input = input;
+    t.priority = priority;
+    t.burst_time = auto_burst(type, input);
+    t.remaining_time = t.burst_time;
+    t.arrival_time = task_count; // arrival order
+    t.queue_level = (priority >= 4) ? 0 : (priority >= 2) ? 1 : 2;
+    t.started = 0;
+    t.completed = 0;
+    t.first_run_time = -1;
+
+    tasks[task_count] = t;
+    task_count++;
+
+    printf("\n  Task added: [T%d] %s(%d) | Priority: %d | Burst: %d | Arrival: %d\n",
+           t.id, task_type_name(t.type), t.input, t.priority, t.burst_time, t.arrival_time);
+}
+
+void view_tasks() {
+    if (task_count == 0) {
+        printf("\n  No tasks in queue.\n");
+        return;
+    }
+    printf("\n  %-4s %-12s %-8s %-10s %-8s %-8s\n",
+           "ID", "Type", "Input", "Priority", "Burst", "Arrival");
+    printf("  -------------------------------------------------------\n");
+    for (int i = 0; i < task_count; i++) {
+        printf("  T%-3d %-12s %-8d %-10d %-8d %-8d\n",
+               tasks[i].id, task_type_name(tasks[i].type),
+               tasks[i].input, tasks[i].priority,
+               tasks[i].burst_time, tasks[i].arrival_time);
+    }
+    printf("  Total tasks: %d\n", task_count);
+}
+
+// ============================================================
+// SECTION 4: SCHEDULING ALGORITHMS (Members 2, 3, 4)
+// ============================================================
+
+void reset_tasks() {
+    for (int i = 0; i < task_count; i++) {
+        tasks[i].remaining_time = tasks[i].burst_time;
+        tasks[i].waiting_time = 0;
+        tasks[i].turnaround_time = 0;
+        tasks[i].response_time = 0;
+        tasks[i].completion_time = 0;
+        tasks[i].first_run_time = -1;
+        tasks[i].started = 0;
+        tasks[i].completed = 0;
+    }
+    gantt_len = 0;
+    scheduled_count = 0;
+}
+
+// --- FCFS ---
+void schedule_fcfs() {
+    reset_tasks();
+    // copy tasks in arrival order (already sorted)
+    Task temp[MAX_TASKS];
+    for (int i = 0; i < task_count; i++)
+        temp[i] = tasks[i];
+
+    int current_time = 0;
+    for (int i = 0; i < task_count; i++) {
+        if (current_time < temp[i].arrival_time)
+            current_time = temp[i].arrival_time;
+
+        temp[i].first_run_time = current_time;
+        temp[i].response_time = current_time - temp[i].arrival_time;
+        temp[i].waiting_time = current_time - temp[i].arrival_time;
+
+        for (int t = 0; t < temp[i].burst_time; t++)
+            gantt[gantt_len++] = temp[i].id;
+
+        current_time += temp[i].burst_time;
+        temp[i].completion_time = current_time;
+        temp[i].turnaround_time = current_time - temp[i].arrival_time;
+        temp[i].completed = 1;
+    }
+
+    // copy results back
+    for (int i = 0; i < task_count; i++)
+        tasks[i] = temp[i];
+
+    // build scheduled order
+    scheduled_count = task_count;
+    for (int i = 0; i < task_count; i++)
+        scheduled[i] = tasks[i];
+}
+
+// --- SJF Non-Preemptive ---
+void schedule_sjf() {
+    reset_tasks();
+    Task temp[MAX_TASKS];
+    int done[MAX_TASKS] = {0};
+    for (int i = 0; i < task_count; i++)
+        temp[i] = tasks[i];
+
+    int current_time = 0;
+    int completed = 0;
+    scheduled_count = 0;
+
+    while (completed < task_count) {
+        int shortest = -1;
+        int min_burst = 99999;
+
+        for (int i = 0; i < task_count; i++) {
+            if (!done[i] && temp[i].arrival_time <= current_time) {
+                if (temp[i].burst_time < min_burst) {
+                    min_burst = temp[i].burst_time;
+                    shortest = i;
+                }
+            }
+        }
+
+        if (shortest == -1) {
+            current_time++;
+            continue;
+        }
+
+        temp[shortest].first_run_time = current_time;
+        temp[shortest].response_time = current_time - temp[shortest].arrival_time;
+        temp[shortest].waiting_time = current_time - temp[shortest].arrival_time;
+
+        for (int t = 0; t < temp[shortest].burst_time; t++)
+            gantt[gantt_len++] = temp[shortest].id;
+
+        current_time += temp[shortest].burst_time;
+        temp[shortest].completion_time = current_time;
+        temp[shortest].turnaround_time = current_time - temp[shortest].arrival_time;
+        temp[shortest].completed = 1;
+        done[shortest] = 1;
+        scheduled[scheduled_count++] = temp[shortest];
+        completed++;
+    }
+
+    for (int i = 0; i < task_count; i++)
+        tasks[i] = temp[i];
+}
+
+// --- SJF Preemptive (SRTF) ---
+void schedule_srtf() {
+    reset_tasks();
+    Task temp[MAX_TASKS];
+    for (int i = 0; i < task_count; i++) {
+        temp[i] = tasks[i];
+        temp[i].remaining_time = temp[i].burst_time;
+    }
+
+    int current_time = 0;
+    int completed = 0;
+    int total_burst = 0;
+    for (int i = 0; i < task_count; i++)
+        total_burst += temp[i].burst_time;
+
+    while (completed < task_count) {
+        int shortest = -1;
+        int min_rem = 99999;
+
+        for (int i = 0; i < task_count; i++) {
+            if (!temp[i].completed && temp[i].arrival_time <= current_time) {
+                if (temp[i].remaining_time < min_rem) {
+                    min_rem = temp[i].remaining_time;
+                    shortest = i;
+                }
+            }
+        }
+
+        if (shortest == -1) {
+            current_time++;
+            continue;
+        }
+
+        if (temp[shortest].first_run_time == -1)
+            temp[shortest].first_run_time = current_time;
+
+        gantt[gantt_len++] = temp[shortest].id;
+        temp[shortest].remaining_time--;
+        current_time++;
+
+        if (temp[shortest].remaining_time == 0) {
+            temp[shortest].completion_time = current_time;
+            temp[shortest].turnaround_time = current_time - temp[shortest].arrival_time;
+            temp[shortest].waiting_time = temp[shortest].turnaround_time - temp[shortest].burst_time;
+            temp[shortest].response_time = temp[shortest].first_run_time - temp[shortest].arrival_time;
+            temp[shortest].completed = 1;
+            completed++;
+        }
+    }
+
+    for (int i = 0; i < task_count; i++)
+        tasks[i] = temp[i];
+
+    // build scheduled order by completion time
+    scheduled_count = 0;
+    int added[MAX_TASKS] = {0};
+    for (int t = 0; t < gantt_len; t++) {
+        int tid = gantt[t];
+        for (int i = 0; i < task_count; i++) {
+            if (tasks[i].id == tid && tasks[i].completed && !added[i]) {
+                if (tasks[i].completion_time == t + 1) {
+                    scheduled[scheduled_count++] = tasks[i];
+                    added[i] = 1;
+                }
+            }
+        }
+    }
+}
+
+// --- Priority Preemptive ---
+void schedule_priority_preemptive() {
+    reset_tasks();
+    Task temp[MAX_TASKS];
+    for (int i = 0; i < task_count; i++) {
+        temp[i] = tasks[i];
+        temp[i].remaining_time = temp[i].burst_time;
+    }
+
+    int current_time = 0;
+    int completed = 0;
+
+    while (completed < task_count) {
+        int highest = -1;
+        int max_pri = -1;
+
+        for (int i = 0; i < task_count; i++) {
+            if (!temp[i].completed && temp[i].arrival_time <= current_time) {
+                if (temp[i].priority > max_pri) {
+                    max_pri = temp[i].priority;
+                    highest = i;
+                }
+            }
+        }
+
+        if (highest == -1) {
+            current_time++;
+            continue;
+        }
+
+        if (temp[highest].first_run_time == -1)
+            temp[highest].first_run_time = current_time;
+
+        gantt[gantt_len++] = temp[highest].id;
+        temp[highest].remaining_time--;
+        current_time++;
+
+        if (temp[highest].remaining_time == 0) {
+            temp[highest].completion_time = current_time;
+            temp[highest].turnaround_time = current_time - temp[highest].arrival_time;
+            temp[highest].waiting_time = temp[highest].turnaround_time - temp[highest].burst_time;
+            temp[highest].response_time = temp[highest].first_run_time - temp[highest].arrival_time;
+            temp[highest].completed = 1;
+            completed++;
+        }
+    }
+
+    for (int i = 0; i < task_count; i++)
+        tasks[i] = temp[i];
+}
+
+// --- Round Robin ---
+void schedule_rr(int quantum) {
+    reset_tasks();
+    Task temp[MAX_TASKS];
+    int queue[MAX_TASKS * 10]; // ready queue (task indices)
+    int q_front = 0, q_rear = 0;
+    int in_queue[MAX_TASKS] = {0};
+
+    for (int i = 0; i < task_count; i++) {
+        temp[i] = tasks[i];
+        temp[i].remaining_time = temp[i].burst_time;
+    }
+
+    int current_time = 0;
+    int completed = 0;
+
+    // add tasks arriving at time 0
+    for (int i = 0; i < task_count; i++) {
+        if (temp[i].arrival_time <= 0) {
+            queue[q_rear++] = i;
+            in_queue[i] = 1;
+        }
+    }
+
+    while (completed < task_count) {
+        if (q_front == q_rear) {
+            // no task in queue, advance time
+            current_time++;
+            for (int i = 0; i < task_count; i++) {
+                if (!temp[i].completed && !in_queue[i] && temp[i].arrival_time <= current_time) {
+                    queue[q_rear++] = i;
+                    in_queue[i] = 1;
+                }
+            }
+            continue;
+        }
+
+        int idx = queue[q_front++];
+
+        if (temp[idx].first_run_time == -1)
+            temp[idx].first_run_time = current_time;
+
+        int run_time = (temp[idx].remaining_time < quantum) ? temp[idx].remaining_time : quantum;
+
+        for (int t = 0; t < run_time; t++) {
+            gantt[gantt_len++] = temp[idx].id;
+            current_time++;
+
+            // check for new arrivals at each time unit
+            for (int i = 0; i < task_count; i++) {
+                if (!temp[i].completed && !in_queue[i] && temp[i].arrival_time <= current_time) {
+                    queue[q_rear++] = i;
+                    in_queue[i] = 1;
+                }
+            }
+        }
+
+        temp[idx].remaining_time -= run_time;
+
+        if (temp[idx].remaining_time == 0) {
+            temp[idx].completion_time = current_time;
+            temp[idx].turnaround_time = current_time - temp[idx].arrival_time;
+            temp[idx].waiting_time = temp[idx].turnaround_time - temp[idx].burst_time;
+            temp[idx].response_time = temp[idx].first_run_time - temp[idx].arrival_time;
+            temp[idx].completed = 1;
+            completed++;
+        } else {
+            // put back in queue
+            queue[q_rear++] = idx;
+        }
+    }
+
+    for (int i = 0; i < task_count; i++)
+        tasks[i] = temp[i];
+}
+
+// --- Multi-level Queue ---
+void schedule_mlq() {
+    reset_tasks();
+    Task temp[MAX_TASKS];
+    for (int i = 0; i < task_count; i++) {
+        temp[i] = tasks[i];
+        temp[i].remaining_time = temp[i].burst_time;
+        // queue_level: 0=high (pri 4-5), 1=mid (pri 2-3), 2=low (pri 1)
+        temp[i].queue_level = (temp[i].priority >= 4) ? 0 : (temp[i].priority >= 2) ? 1 : 2;
+    }
+
+    int current_time = 0;
+    int completed = 0;
+    int quantum_high = 1;
+    int quantum_mid = 2;
+
+    while (completed < task_count) {
+        int found = -1;
+        int level = -1;
+
+        // check high priority queue first
+        for (int i = 0; i < task_count; i++) {
+            if (!temp[i].completed && temp[i].queue_level == 0 && temp[i].arrival_time <= current_time) {
+                found = i; level = 0; break;
+            }
+        }
+        // then mid
+        if (found == -1) {
+            for (int i = 0; i < task_count; i++) {
+                if (!temp[i].completed && temp[i].queue_level == 1 && temp[i].arrival_time <= current_time) {
+                    found = i; level = 1; break;
+                }
+            }
+        }
+        // then low (FCFS)
+        if (found == -1) {
+            for (int i = 0; i < task_count; i++) {
+                if (!temp[i].completed && temp[i].queue_level == 2 && temp[i].arrival_time <= current_time) {
+                    found = i; level = 2; break;
+                }
+            }
+        }
+
+        if (found == -1) {
+            current_time++;
+            continue;
+        }
+
+        if (temp[found].first_run_time == -1)
+            temp[found].first_run_time = current_time;
+
+        int quantum;
+        if (level == 0) quantum = quantum_high;
+        else if (level == 1) quantum = quantum_mid;
+        else quantum = temp[found].remaining_time; // FCFS = run to completion
+
+        int run_time = (temp[found].remaining_time < quantum) ? temp[found].remaining_time : quantum;
+
+        for (int t = 0; t < run_time; t++)
+            gantt[gantt_len++] = temp[found].id;
+
+        temp[found].remaining_time -= run_time;
+        current_time += run_time;
+
+        if (temp[found].remaining_time == 0) {
+            temp[found].completion_time = current_time;
+            temp[found].turnaround_time = current_time - temp[found].arrival_time;
+            temp[found].waiting_time = temp[found].turnaround_time - temp[found].burst_time;
+            temp[found].response_time = temp[found].first_run_time - temp[found].arrival_time;
+            temp[found].completed = 1;
+            completed++;
+        }
+    }
+
+    for (int i = 0; i < task_count; i++)
+        tasks[i] = temp[i];
+}
+
+// ============================================================
+// SECTION 5: DISPLAY - GANTT CHART & METRICS (Member 7)
+// ============================================================
+
+void print_gantt() {
+    if (gantt_len == 0) return;
+
+    printf("\n  --- GANTT CHART ---\n  ");
+
+    // top bar
+    int i = 0;
+    while (i < gantt_len) {
+        int start = i;
+        int tid = gantt[i];
+        while (i < gantt_len && gantt[i] == tid) i++;
+        int len = i - start;
+
+        printf("| ");
+        printf("T%d", tid);
+        for (int s = 0; s < len - 1; s++) printf(" ");
+        printf(" ");
+    }
+    printf("|\n  ");
+
+    // time markers
+    i = 0;
+    printf("0");
+    while (i < gantt_len) {
+        int tid = gantt[i];
+        int start = i;
+        while (i < gantt_len && gantt[i] == tid) i++;
+        int len = i - start;
+
+        // pad to align with bar above
+        int digits_tid = 1;
+        if (tid >= 10) digits_tid = 2;
+        for (int s = 0; s < len + 2 + digits_tid - 1; s++) printf(" ");
+
+        printf("%d", i);
+    }
+    printf("\n");
+}
+
+void print_metrics() {
+    printf("\n  --- METRICS TABLE ---\n");
+    printf("  %-5s %-8s %-7s %-9s %-9s %-12s %-9s\n",
+           "Task", "Arrival", "Burst", "Priority", "Waiting", "Turnaround", "Response");
+    printf("  -------------------------------------------------------------------\n");
+
+    float total_w = 0, total_t = 0, total_r = 0;
+    for (int i = 0; i < task_count; i++) {
+        printf("  T%-4d %-8d %-7d %-9d %-9d %-12d %-9d\n",
+               tasks[i].id, tasks[i].arrival_time, tasks[i].burst_time,
+               tasks[i].priority, tasks[i].waiting_time,
+               tasks[i].turnaround_time, tasks[i].response_time);
+        total_w += tasks[i].waiting_time;
+        total_t += tasks[i].turnaround_time;
+        total_r += tasks[i].response_time;
+    }
+
+    float avg_w = total_w / task_count;
+    float avg_t = total_t / task_count;
+    float avg_r = total_r / task_count;
+
+    printf("  -------------------------------------------------------------------\n");
+    printf("  Average Waiting Time:     %.2f\n", avg_w);
+    printf("  Average Turnaround Time:  %.2f\n", avg_t);
+    printf("  Average Response Time:    %.2f\n", avg_r);
+
+    // store for comparison
+    if (comparison_count < 6) {
+        comparisons[comparison_count].avg_waiting = avg_w;
+        comparisons[comparison_count].avg_turnaround = avg_t;
+        comparisons[comparison_count].avg_response = avg_r;
+        comparisons[comparison_count].used = 1;
+        comparison_count++;
+    }
+}
+
+void print_comparison() {
+    if (comparison_count == 0) {
+        printf("\n  No algorithms have been run yet.\n");
+        return;
+    }
+
+    printf("\n  ========================================\n");
+    printf("         ALGORITHM COMPARISON TABLE\n");
+    printf("  ========================================\n\n");
+    printf("  %-18s %-12s %-14s %-12s\n",
+           "Algorithm", "Avg Wait", "Avg Turnaround", "Avg Response");
+    printf("  ---------------------------------------------------------\n");
+
+    float best_w = 99999, best_t = 99999, best_r = 99999;
+    int bw_i = 0, bt_i = 0, br_i = 0;
+
+    for (int i = 0; i < comparison_count; i++) {
+        if (comparisons[i].used) {
+            printf("  %-18s %-12.2f %-14.2f %-12.2f\n",
+                   comparisons[i].algo_name,
+                   comparisons[i].avg_waiting,
+                   comparisons[i].avg_turnaround,
+                   comparisons[i].avg_response);
+            if (comparisons[i].avg_waiting < best_w) { best_w = comparisons[i].avg_waiting; bw_i = i; }
+            if (comparisons[i].avg_turnaround < best_t) { best_t = comparisons[i].avg_turnaround; bt_i = i; }
+            if (comparisons[i].avg_response < best_r) { best_r = comparisons[i].avg_response; br_i = i; }
+        }
+    }
+
+    printf("  ---------------------------------------------------------\n");
+    printf("  BEST Waiting:     %s (%.2f)\n", comparisons[bw_i].algo_name, best_w);
+    printf("  BEST Turnaround:  %s (%.2f)\n", comparisons[bt_i].algo_name, best_t);
+    printf("  BEST Response:    %s (%.2f)\n", comparisons[br_i].algo_name, best_r);
+}
+
+// ============================================================
+// SECTION 6: THREAD-BASED EXECUTION (Member 5)
+// ============================================================
+
+int thread_task_index = 0;
+
+void *worker_thread(void *arg) {
+    int worker_id = *(int *)arg;
+
+    while (1) {
+        sem_wait(&full_slots);
+        pthread_mutex_lock(&buf_mutex);
+
+        if (buf_count == 0) {
+            pthread_mutex_unlock(&buf_mutex);
+            sem_post(&empty_slots);
+            break;
+        }
+
+        Task t = buffer[buf_out];
+        buf_out = (buf_out + 1) % BUFFER_SIZE;
+        buf_count--;
+
+        pthread_mutex_unlock(&buf_mutex);
+        sem_post(&empty_slots);
+
+        if (t.id == -1) break; // poison pill
+
+        printf("  [Thread-%d] picked up T%d: %s(%d)\n",
+               worker_id, t.id, task_type_name(t.type), t.input);
+
+        long long result = execute_task(&t);
+
+        pthread_mutex_lock(&result_mutex);
+        completed_results[t.id - 1] = result;
+        completed_flags[t.id - 1] = 1;
+
+        if (t.type == 1) {
+            printf("  [Thread-%d] T%d completed. Result: %d is %s\n",
+                   worker_id, t.id, t.input, result ? "PRIME" : "NOT PRIME");
+        } else {
+            printf("  [Thread-%d] T%d completed. Result: %lld\n",
+                   worker_id, t.id, result);
+        }
+        pthread_mutex_unlock(&result_mutex);
+    }
+
+    return NULL;
+}
+
+void execute_with_threads() {
+    printf("\n  --- Thread-based Execution (Producer-Consumer) ---\n\n");
+
+    sem_init(&empty_slots, 0, BUFFER_SIZE);
+    sem_init(&full_slots, 0, 0);
+    buf_in = 0; buf_out = 0; buf_count = 0;
+    memset(completed_flags, 0, sizeof(completed_flags));
+
+    pthread_t workers[NUM_WORKERS];
+    int worker_ids[NUM_WORKERS];
+
+    // create worker threads (consumers)
+    for (int i = 0; i < NUM_WORKERS; i++) {
+        worker_ids[i] = i + 1;
+        pthread_create(&workers[i], NULL, worker_thread, &worker_ids[i]);
+    }
+
+    // producer: feed tasks in scheduled order
+    for (int i = 0; i < task_count; i++) {
+        sem_wait(&empty_slots);
+        pthread_mutex_lock(&buf_mutex);
+
+        buffer[buf_in] = tasks[i]; // use tasks[] which is already in scheduled order
+        buf_in = (buf_in + 1) % BUFFER_SIZE;
+        buf_count++;
+
+        pthread_mutex_unlock(&buf_mutex);
+        sem_post(&full_slots);
+
+        usleep(10000); // small delay for readable output
+    }
+
+    // send poison pills to stop workers
+    for (int i = 0; i < NUM_WORKERS; i++) {
+        sem_wait(&empty_slots);
+        pthread_mutex_lock(&buf_mutex);
+
+        Task poison;
+        memset(&poison, 0, sizeof(Task));
+        poison.id = -1;
+        buffer[buf_in] = poison;
+        buf_in = (buf_in + 1) % BUFFER_SIZE;
+        buf_count++;
+
+        pthread_mutex_unlock(&buf_mutex);
+        sem_post(&full_slots);
+    }
+
+    for (int i = 0; i < NUM_WORKERS; i++)
+        pthread_join(workers[i], NULL);
+
+    sem_destroy(&empty_slots);
+    sem_destroy(&full_slots);
+
+    printf("\n  All tasks completed via threads.\n");
+}
+
+// ============================================================
+// SECTION 7: FORK-BASED EXECUTION (Member 6)
+// ============================================================
+
+void execute_with_fork() {
+    printf("\n  --- Fork-based Execution (Pipes) ---\n\n");
+
+    for (int i = 0; i < task_count; i++) {
+        int pipefd[2];
+        if (pipe(pipefd) == -1) {
+            perror("pipe");
+            continue;
+        }
+
+        pid_t pid = fork();
+
+        if (pid < 0) {
+            perror("fork");
+            continue;
+        }
+
+        if (pid == 0) {
+            // child process
+            close(pipefd[0]); // close read end
+
+            long long result = execute_task(&tasks[i]);
+
+            write(pipefd[1], &result, sizeof(long long));
+            close(pipefd[1]);
+
+            printf("  [PID %d] T%d: %s(%d) completed.\n",
+                   getpid(), tasks[i].id, task_type_name(tasks[i].type), tasks[i].input);
+
+            exit(0);
+        } else {
+            // parent process
+            close(pipefd[1]); // close write end
+
+            long long result;
+            read(pipefd[0], &result, sizeof(long long));
+            close(pipefd[0]);
+
+            int status;
+            wait(&status);
+
+            completed_results[tasks[i].id - 1] = result;
+            completed_flags[tasks[i].id - 1] = 1;
+
+            if (tasks[i].type == 1) {
+                printf("  [Parent] received from PID %d: T%d = %d is %s\n",
+                       pid, tasks[i].id, tasks[i].input, result ? "PRIME" : "NOT PRIME");
+            } else {
+                printf("  [Parent] received from PID %d: T%d = %lld\n",
+                       pid, tasks[i].id, result);
+            }
+        }
+    }
+
+    printf("\n  All tasks completed via fork.\n");
+}
+
+// ============================================================
+// SECTION 8: LOGGING (Member 7)
+// ============================================================
+
+void save_log(const char *algo_name) {
+    mkdir("./logs", 0755);
+
+    char filename[100];
+    snprintf(filename, sizeof(filename), "./logs/run_%03d_%s.log",
+             comparison_count, algo_name);
+
+    FILE *f = fopen(filename, "w");
+    if (!f) {
+        printf("  Could not create log file.\n");
+        return;
+    }
+
+    fprintf(f, "Algorithm: %s\n", algo_name);
+    fprintf(f, "Tasks: %d\n\n", task_count);
+
+    fprintf(f, "%-5s %-12s %-8s %-9s %-9s %-12s %-9s\n",
+            "Task", "Type", "Input", "Waiting", "Turnaround", "Response", "Result");
+    fprintf(f, "-----------------------------------------------------------\n");
+
+    for (int i = 0; i < task_count; i++) {
+        fprintf(f, "T%-4d %-12s %-8d %-9d %-12d %-9d",
+                tasks[i].id, task_type_name(tasks[i].type), tasks[i].input,
+                tasks[i].waiting_time, tasks[i].turnaround_time, tasks[i].response_time);
+
+        if (completed_flags[tasks[i].id - 1])
+            fprintf(f, " %lld", completed_results[tasks[i].id - 1]);
+
+        fprintf(f, "\n");
+    }
+
+    float total_w = 0, total_t = 0, total_r = 0;
+    for (int i = 0; i < task_count; i++) {
+        total_w += tasks[i].waiting_time;
+        total_t += tasks[i].turnaround_time;
+        total_r += tasks[i].response_time;
+    }
+    fprintf(f, "\nAvg Waiting: %.2f\n", total_w / task_count);
+    fprintf(f, "Avg Turnaround: %.2f\n", total_t / task_count);
+    fprintf(f, "Avg Response: %.2f\n", total_r / task_count);
+
+    fclose(f);
+    printf("  Log saved to %s\n", filename);
+}
+
+void view_logs() {
+    printf("\n  --- LOGS ---\n");
+
+    // list log files using ls
+    printf("  Log files in ./logs/:\n");
+
+    int pipefd[2];
+    pipe(pipefd);
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        execlp("ls", "ls", "./logs/", NULL);
+        exit(1);
+    } else {
+        close(pipefd[1]);
+        char buf[1024];
+        int n = read(pipefd[0], buf, sizeof(buf) - 1);
+        close(pipefd[0]);
+        wait(NULL);
+
+        if (n > 0) {
+            buf[n] = '\0';
+            // number each file
+            char *line = strtok(buf, "\n");
+            int count = 1;
+            char files[20][100];
+            while (line && count <= 20) {
+                strcpy(files[count - 1], line);
+                printf("    %d. %s\n", count, line);
+                count++;
+                line = strtok(NULL, "\n");
+            }
+
+            printf("\n  Enter file number to view (0 to go back): ");
+            int choice;
+            scanf("%d", &choice);
+
+            if (choice > 0 && choice < count) {
+                char filepath[200];
+                snprintf(filepath, sizeof(filepath), "./logs/%s", files[choice - 1]);
+
+                FILE *f = fopen(filepath, "r");
+                if (f) {
+                    printf("\n  --- LOG: %s ---\n", files[choice - 1]);
+                    char line_buf[256];
+                    while (fgets(line_buf, sizeof(line_buf), f))
+                        printf("  %s", line_buf);
+                    printf("  --- END LOG ---\n");
+                    fclose(f);
+                }
+            }
+        } else {
+            printf("    No log files found.\n");
+        }
+    }
+}
+
+// ============================================================
+// SECTION 9: MAIN SCHEDULER RUNNER
+// ============================================================
+
+void run_scheduler() {
+    if (task_count == 0) {
+        printf("\n  No tasks to schedule. Add tasks first.\n");
+        return;
+    }
+
+    printf("\n  Select Algorithm:\n");
+    printf("    1. FCFS (First Come First Serve)\n");
+    printf("    2. SJF (Shortest Job First)\n");
+    printf("    3. SRTF (Shortest Remaining Time First)\n");
+    printf("    4. Priority (Preemptive)\n");
+    printf("    5. Round Robin\n");
+    printf("    6. Multi-level Queue\n");
+    printf("  Choice: ");
+
+    int algo;
+    scanf("%d", &algo);
+    if (algo < 1 || algo > 6) {
+        printf("  Invalid choice.\n");
+        return;
+    }
+
+    char algo_name[30];
+    int quantum = 2;
+
+    switch (algo) {
+        case 1:
+            strcpy(algo_name, "FCFS");
+            schedule_fcfs();
+            break;
+        case 2:
+            strcpy(algo_name, "SJF");
+            schedule_sjf();
+            break;
+        case 3:
+            strcpy(algo_name, "SRTF");
+            schedule_srtf();
+            break;
+        case 4:
+            strcpy(algo_name, "Priority");
+            schedule_priority_preemptive();
+            break;
+        case 5:
+            printf("  Enter time quantum: ");
+            scanf("%d", &quantum);
+            if (quantum < 1) quantum = 1;
+            snprintf(algo_name, sizeof(algo_name), "RR(q=%d)", quantum);
+            schedule_rr(quantum);
+            break;
+        case 6:
+            strcpy(algo_name, "Multi-level Q");
+            schedule_mlq();
+            break;
+    }
+
+    // store algo name for comparison
+    if (comparison_count < 6) {
+        strcpy(comparisons[comparison_count].algo_name, algo_name);
+    }
+
+    printf("\n  Running %s...\n", algo_name);
+
+    // print gantt chart
+    print_gantt();
+
+    // print metrics
+    print_metrics();
+
+    // select execution mode
+    printf("\n  Select Execution Mode:\n");
+    printf("    1. Thread-based (Producer-Consumer)\n");
+    printf("    2. Process-based (Fork + Pipe)\n");
+    printf("    3. Skip execution (scheduling only)\n");
+    printf("  Choice: ");
+
+    int mode;
+    scanf("%d", &mode);
+
+    if (mode == 1) {
+        execute_with_threads();
+    } else if (mode == 2) {
+        execute_with_fork();
+    } else {
+        printf("\n  Scheduling results displayed. Execution skipped.\n");
+    }
+
+    // save log
+    save_log(algo_name);
+
+    printf("\n  %s results saved. Run another algorithm to compare.\n", algo_name);
+}
+
+// ============================================================
+// SECTION 10: MAIN MENU
+// ============================================================
+
+int main() {
+    printf("\n  ========================================\n");
+    printf("     CONCURRENT TASK SCHEDULER v1.0\n");
+    printf("  ========================================\n");
+
+    int running = 1;
+    while (running) {
+        printf("\n  MAIN MENU:\n");
+        printf("    1. Add Task\n");
+        printf("    2. View Task Queue\n");
+        printf("    3. Run Scheduler\n");
+        printf("    4. Compare Algorithms\n");
+        printf("    5. View Logs\n");
+        printf("    6. Clear All Tasks\n");
+        printf("    7. Exit\n");
+        printf("  Choice: ");
+
+        int choice;
+        if (scanf("%d", &choice) != 1) {
+            // clear bad input
+            while (getchar() != '\n');
+            printf("  Invalid input.\n");
+            continue;
+        }
+
+        switch (choice) {
+            case 1:
+                add_task();
+                break;
+            case 2:
+                view_tasks();
+                break;
+            case 3:
+                run_scheduler();
+                break;
+            case 4:
+                print_comparison();
+                break;
+            case 5:
+                view_logs();
+                break;
+            case 6:
+                task_count = 0;
+                comparison_count = 0;
+                memset(completed_flags, 0, sizeof(completed_flags));
+                printf("\n  All tasks cleared.\n");
+                break;
+            case 7:
+                running = 0;
+                printf("\n  Scheduler exited. Goodbye!\n\n");
+                break;
+            default:
+                printf("  Invalid choice.\n");
+        }
+    }
+
+    return 0;
+}
+
+Code link:
+https://docs.google.com/document/d/1V1I5_4JSi5Mv8W6gnnofy-Lp9FW8esUfSAKcg4NJtWE/edit?pli=1&tab=t.0
